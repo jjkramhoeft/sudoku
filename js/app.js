@@ -60,7 +60,7 @@
     timer: true,
     pictures: true,
     nsfw: false,
-    sub: '', // empty = the prepared subreddits in pictures.json
+    sub: '', // empty = the museum paintings in pictures.json
     hints: 3,
   }, store.get(KEY_SETTINGS, {}));
   if (!HINT_OPTIONS.includes(settings.hints)) settings.hints = HINT_OPTIONS[0];
@@ -117,19 +117,15 @@
   }
 
   /* ---------- Win pictures ----------
-     pictures.json is built from Reddit RSS feeds by tools/update_pictures.py (daily GitHub Action),
-     since the browser cannot read Reddit directly. Picsum is the fallback. */
+     pictures.json holds public-domain paintings from the Met Museum, built by tools/update_pictures.py
+     (daily GitHub Action). A subreddit typed in settings is read live through meme-api instead.
+     Picsum is the fallback. */
 
   let picPromise = null;
-  let picData = null;
   const picDataPromise = fetch('pictures.json', { cache: 'no-cache' })
     .then((r) => (r.ok ? r.json() : null))
-    .then((d) => {
-      if (d && Array.isArray(d.subs) && Array.isArray(d.pictures)) picData = d;
-      return picData;
-    })
+    .then((d) => (d && Array.isArray(d.pictures) ? d : null))
     .catch(() => null);
-  const picSubs = () => (picData ? picData.subs : []);
 
   function loadImage(url) {
     return new Promise((resolve, reject) => {
@@ -140,54 +136,44 @@
     });
   }
 
-  const pick = (list) => list[(Math.random() * list.length) | 0];
   const SUB_NAME = /^[A-Za-z0-9_]{2,21}$/;
   const normalizeSub = (v) => v.trim().replace(/^\/?r\//i, '').replace(/\/$/, '');
-  const preparedSub = (name) => picSubs().find((s) => s.toLowerCase() === name.toLowerCase());
   const decodeHtml = (t) => new DOMParser().parseFromString(t, 'text/html').documentElement.textContent;
 
-  /* Live fallback for subreddits that are not in pictures.json. meme-api allows browser
-     requests but only knows a handful of current posts per subreddit. */
+  /* meme-api allows browser requests to Reddit but only knows a handful of current posts per subreddit. */
   async function memePosts(sub) {
     const res = await fetch(`https://meme-api.com/gimme/${encodeURIComponent(sub)}/50`);
     const data = await res.json();
     return (data.memes || [])
       .filter((m) => /\.(jpe?g|png|gif|webp)$/i.test(m.url))
-      .map((m) => ({ url: m.url, link: m.postLink, title: decodeHtml(m.title), sub: m.subreddit, nsfw: m.nsfw }));
+      .map((m) => ({ url: m.url, link: m.postLink, title: decodeHtml(m.title), credit: 'r/' + m.subreddit, nsfw: m.nsfw }));
   }
 
   async function candidatePictures() {
-    const data = await picDataPromise;
-    const prepared = settings.sub ? preparedSub(settings.sub) : null;
-    if (settings.sub && !prepared) {
+    if (settings.sub) {
       try {
         const posts = await memePosts(settings.sub);
         if (posts.length) return posts;
-      } catch (e) { /* fall back to the prepared pictures */ }
+      } catch (e) { /* fall back to the museum pictures */ }
     }
-    if (!data) return [];
-    const subs = prepared ? [prepared] : picSubs();
-    return data.pictures.filter((p) => subs.includes(p.sub));
+    const data = await picDataPromise;
+    return data ? data.pictures : [];
   }
 
   async function fetchPicture() {
     const candidates = await candidatePictures();
-    if (candidates.length) {
-      const seen = store.get(KEY_SEEN, []);
-      const usable = candidates.filter((p) => settings.nsfw || !p.nsfw);
-      const fresh = usable.filter((p) => !seen.includes(p.link));
-      const bySub = new Map();
-      for (const p of fresh.length ? fresh : usable) {
-        if (!bySub.has(p.sub)) bySub.set(p.sub, []);
-        bySub.get(p.sub).push(p);
-      }
-      // Pick the subreddit first so every source is equally likely, whatever its size.
-      for (let tries = 0; tries < 3 && bySub.size; tries++) {
-        const p = pick(bySub.get(pick([...bySub.keys()])));
+    const seen = store.get(KEY_SEEN, []);
+    const usable = candidates.filter((p) => settings.nsfw || !p.nsfw);
+    const fresh = usable.filter((p) => !seen.includes(p.link));
+    const pool = fresh.length ? fresh : usable;
+    for (let tries = 0; tries < 3 && pool.length; tries++) {
+      const p = pool.splice((Math.random() * pool.length) | 0, 1)[0];
+      for (const url of [p.url, p.small]) {
+        if (!url) continue;
         try {
-          await loadImage(p.url);
-          return { url: p.url, credit: 'r/' + p.sub, link: p.link, title: p.title };
-        } catch (e) { /* image gone; try another */ }
+          await loadImage(url);
+          return { url, credit: p.credit, link: p.link, title: p.title };
+        } catch (e) { /* resizer down or image gone; try the next one */ }
       }
     }
     const url = `https://picsum.photos/1600/1000?random=${Date.now()}`;
@@ -215,7 +201,7 @@
     credit.title = pic.title || '';
     $('pic').hidden = false;
     modalEl.classList.add('with-pic');
-    if (pic.link.includes('redd')) {
+    if (!pic.link.includes('picsum')) {
       const seen = store.get(KEY_SEEN, []);
       seen.push(pic.link);
       store.set(KEY_SEEN, seen.slice(-500));
@@ -746,12 +732,10 @@
     showSettings();
   }
 
-  /* Checks a typed subreddit and saves it when pictures can be found for it. */
+  /* Checks a typed subreddit and saves it when pictures can be found for it. Empty = museum paintings. */
   async function checkSub(name) {
     if (!name) return '';
     if (!SUB_NAME.test(name)) return null;
-    const prepared = preparedSub(name);
-    if (prepared) return prepared;
     try {
       return (await memePosts(name)).length ? name : null;
     } catch (e) {
@@ -795,7 +779,7 @@
         <input type="checkbox" data-key="${k}"${settings[k] ? ' checked' : ''}>
         <i class="switch"></i>
       </label>`).join('');
-    const subValue = (settings.sub || picSubs()[0] || '').replace(/[^A-Za-z0-9_]/g, '');
+    const subValue = settings.sub.replace(/[^A-Za-z0-9_]/g, '');
     const hintOpts = HINT_OPTIONS.map((n) =>
       `<button data-act="hints" data-n="${n}" class="${n === settings.hints ? 'on' : ''}">${n}</button>`).join('');
     openModal(`
@@ -808,7 +792,7 @@
         <span>Subreddit</span>
         <label class="sub-input">
           <span>r/</span>
-          <input id="subInput" type="text" value="${subValue}" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Subreddit">
+          <input id="subInput" type="text" value="${subValue}" placeholder="museum art" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="Subreddit">
           <i class="sub-state ok" id="subState"></i>
         </label>
       </div>

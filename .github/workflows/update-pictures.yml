@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['tools/subreddits.txt', 'tools/update_pictures.py']
+    paths: ['tools/update_pictures.py']
 
 permissions:
   contents: write
@@ -26,7 +26,7 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Fetch pictures from Reddit RSS
+      - name: Fetch paintings from the Met Museum API
         run: python tools/update_pictures.py
 
       - name: Commit pictures.json if changed

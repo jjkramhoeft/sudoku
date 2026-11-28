@@ -1,104 +1,95 @@
-"""Builds pictures.json from the Reddit RSS feeds of the subreddits in subreddits.txt.
+"""Builds pictures.json from public-domain highlight paintings in the Met Museum's open access API.
 
-The game cannot read Reddit directly (CORS), so this script runs ahead of time,
-daily via GitHub Actions or by hand, and the game loads the resulting file.
-Posts without a thumbnail in the feed are NSFW: Reddit withholds thumbnails for them.
+Reddit ended its RSS feeds in November 2026, so the default win pictures now come from the museum.
+The script runs daily via GitHub Actions (or by hand) and samples a fresh set each time,
+so the pictures rotate. API docs: https://metmuseum.github.io/
 """
-import html
 import json
-import re
+import random
 import sys
 import time
-import urllib.error
+import urllib.parse
 import urllib.request
-import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-SUBS_FILE = ROOT / 'tools' / 'subreddits.txt'
 OUT_FILE = ROOT / 'pictures.json'
-FEED = 'https://www.reddit.com/r/{}/top/.rss?t=month&limit=100'
-USER_AGENT = 'sudoku-pictures/1.0 (+https://github.com/jjkramhoeft/sudoku)'
-DELAY = 6  # seconds between feeds; Reddit rate-limits unauthenticated RSS
-NS = {'a': 'http://www.w3.org/2005/Atom', 'media': 'http://search.yahoo.com/mrss/'}
-IMAGE = re.compile(r'href="(https://(?:i\.redd\.it|i\.imgur\.com)/[^"?]+\.(?:jpe?g|png|webp))"', re.I)
+API = 'https://collectionapi.metmuseum.org/public/collection'
+SEARCH = {'q': '*', 'hasImages': 'true', 'isPublicDomain': 'true', 'isHighlight': 'true', 'medium': 'Paintings'}
+USER_AGENT = 'sudoku-pictures (+https://github.com/jjkramhoeft/sudoku)'
+SAMPLE = 200   # pictures kept per run
+# The Met only serves ~600px web images or multi-megabyte originals, so the originals are resized
+# through images.weserv.nl (free, CDN-cached); the Met's own web image stays as the fallback.
+RESIZE = 'https://images.weserv.nl/?url={}&w=1800&h=1800&fit=inside&we&output=jpg&q=82'
+DELAY = 1      # seconds between requests; the API answers 403 when called much faster
 
 
-def read_subs():
-    lines = SUBS_FILE.read_text(encoding='utf-8').splitlines()
-    return [s.strip() for s in lines if s.strip() and not s.lstrip().startswith('#')]
-
-
-def fetch_feed(sub):
-    req = urllib.request.Request(FEED.format(sub), headers={'User-Agent': USER_AGENT})
-    for attempt in range(4):
-        wait = 30 * (attempt + 1)
+def get(url):
+    req = urllib.request.Request(url, headers={'User-Agent': USER_AGENT})
+    for attempt in range(3):
         try:
             with urllib.request.urlopen(req, timeout=30) as res:
-                return res.read()
-        except urllib.error.HTTPError as e:
-            retry_after = e.headers.get('Retry-After', '')
-            if retry_after.isdigit():
-                wait = max(wait, int(retry_after))
-            print(f'  r/{sub}: attempt {attempt + 1} failed: {e}')
+                return json.load(res)
         except Exception as e:
-            print(f'  r/{sub}: attempt {attempt + 1} failed: {e}')
-        if attempt < 3:
-            time.sleep(wait)
+            print(f'  {url}: attempt {attempt + 1} failed: {e}')
+            time.sleep(20 * (attempt + 1))
     return None
 
 
-def parse_feed(sub, data):
-    pictures = []
-    for entry in ET.fromstring(data).findall('a:entry', NS):
-        content = html.unescape(entry.findtext('a:content', '', NS))
-        image = IMAGE.search(content)
-        if not image:
-            continue  # text, video or gallery post
-        link = entry.find('a:link', NS)
-        pictures.append({
-            'url': image.group(1),
-            'link': link.get('href') if link is not None else f'https://www.reddit.com/r/{sub}',
-            'title': html.unescape(entry.findtext('a:title', '', NS)).strip(),
-            'sub': sub,
-            'nsfw': entry.find('media:thumbnail', NS) is None,
-        })
-    return pictures
+def search_ids():
+    ids, offset = [], 0
+    while True:
+        query = urllib.parse.urlencode({**SEARCH, 'limit': 100, 'offset': offset})
+        data = get(f'{API}/v1.1/search?{query}')
+        page = (data or {}).get('objectIDs') or []
+        ids += page
+        offset += len(page)
+        if not page or offset >= data.get('total', 0):
+            return ids
+        time.sleep(DELAY)
+
+
+def to_picture(obj):
+    if not obj or not obj.get('isPublicDomain'):
+        return None
+    small, original = obj.get('primaryImageSmall'), obj.get('primaryImage')
+    if not small and not original:
+        return None
+    title = (obj.get('title') or 'Untitled').strip()
+    if obj.get('objectDate'):
+        title += f' ({obj["objectDate"]})'
+    artist = (obj.get('artistDisplayName') or '').strip()
+    return {
+        'url': RESIZE.format(urllib.parse.quote(original.removeprefix('https://'), safe='/')) if original else small,
+        'small': small or original,
+        'link': obj.get('objectURL') or f'https://www.metmuseum.org/art/collection/search/{obj["objectID"]}',
+        'title': f'{title}, {artist}' if artist else title,
+        'credit': artist or 'The Met',
+    }
 
 
 def main():
     sys.stdout.reconfigure(line_buffering=True)
-    subs = read_subs()
-    old = {}
-    if OUT_FILE.exists():
-        for p in json.loads(OUT_FILE.read_text(encoding='utf-8')).get('pictures', []):
-            old.setdefault(p['sub'], []).append(p)
+    ids = search_ids()
+    print(f'{len(ids)} matching paintings')
+    pictures = []
+    for object_id in random.sample(ids, min(SAMPLE, len(ids))):
+        time.sleep(DELAY)
+        pic = to_picture(get(f'{API}/v1/objects/{object_id}'))
+        if pic:
+            pictures.append(pic)
 
-    pictures, fetched = [], 0
-    for i, sub in enumerate(subs):
-        if i:
-            time.sleep(DELAY)
-        data = fetch_feed(sub)
-        found = parse_feed(sub, data) if data else []
-        if found:
-            fetched += 1
-            print(f'r/{sub}: {len(found)} pictures ({sum(p["nsfw"] for p in found)} NSFW)')
-        else:
-            found = old.get(sub, [])
-            print(f'r/{sub}: nothing fetched, keeping {len(found)} previous pictures')
-        pictures += found
-
-    if not fetched:
-        sys.exit('No feed could be fetched; pictures.json left unchanged.')
+    if not pictures:
+        sys.exit('Nothing could be fetched; pictures.json left unchanged.')
 
     out = {
         'updated': datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
-        'subs': subs,
+        'source': 'The Metropolitan Museum of Art',
         'pictures': pictures,
     }
     OUT_FILE.write_text(json.dumps(out, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
-    print(f'Wrote {len(pictures)} pictures from {fetched}/{len(subs)} subreddits to {OUT_FILE.name}')
+    print(f'Wrote {len(pictures)} pictures to {OUT_FILE.name}')
 
 
 if __name__ == '__main__':
